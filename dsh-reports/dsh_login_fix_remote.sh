@@ -164,6 +164,37 @@ else
   rm -rf /etc/nginx && cp -a "$BK" /etc/nginx && systemctl reload nginx && echo "已回滚到备份"
 fi
 
+# ---------- 7b. 重启 DSH（让新凭据/新 trusted-host 立即生效）----------
+say "7b) 重启 DSH 服务（若有 systemd 单元）"
+DSH_UNIT2=""
+for u in $(systemctl list-units --all --no-pager --no-legend 2>/dev/null | grep -Ei '(^|\.)(dsh|harness)' | awk '{print $1}'); do
+  DSH_UNIT2="$u"; break
+done
+if [ -z "$DSH_UNIT2" ]; then
+  # 从进程反查
+  PID="$(pgrep -f 'dsh.*web|harness.*web' 2>/dev/null | head -1)"
+  if [ -n "$PID" ]; then
+    echo "发现 DSH 进程 pid=$PID，重启它"
+    kill "$PID" 2>/dev/null
+    sleep 3
+    if ! pgrep -f 'dsh.*web|harness.*web' >/dev/null 2>&1; then
+      echo "进程已退出；若由 supervisor 管理会自动拉起，否则需要手动重启"
+      NEWCMD="$(tr '\0' ' ' < /proc/$PID/cmdline 2>/dev/null)"
+      echo "原启动命令: $NEWCMD"
+      echo "请用该命令重启，例如: cd <工作目录> && $NEWCMD"
+    else
+      echo "进程仍在运行（可能由 supervisor 拉起）"
+    fi
+  else
+    echo "未发现 DSH 进程/单元 —— 若 DSH 由 Docker 托管，请手工: docker restart <容器>"
+  fi
+else
+  echo "重启单元: $DSH_UNIT2"
+  systemctl restart "$DSH_UNIT2" && echo "restart OK" || echo "restart 失败"
+  sleep 3
+  systemctl is-active "$DSH_UNIT2" && echo "服务已 active" || echo "服务未 active（请查看 journalctl -u $DSH_UNIT2）"
+fi
+
 # ---------- 8. auth_request 模式排查（如适用） ----------
 say "8) auth_request / 子请求鉴权排查"
 grep -rn "auth_request\|auth_request_set\|proxy_set_header[[:space:]]\+X-Original-URI\|satisfy" /etc/nginx/ 2>/dev/null | head -20 || echo "(无)"
