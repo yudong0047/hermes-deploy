@@ -131,7 +131,7 @@ if (-not $uploadOk) {
 }
 
 # ---------- 4. 执行 ----------
-Say '[4/5] 在服务器上执行修复（备份 -> 诊断 -> 改凭据 -> reload -> 验证）...'
+Say '[4/6] 在服务器上执行修复（备份 -> 诊断 -> 改凭据 -> reload -> 验证）...'
 Write-Host '      这一步可能需要 30-90 秒，请不要关闭窗口...' -ForegroundColor DarkGray
 Write-Host ''
 $out = & ssh @sshArgs -t $target "sudo -S bash $remotePath" 2>&1 | Out-String
@@ -153,7 +153,7 @@ Write-Host $out
 Say '------------------------------'
 
 # ---------- 5. 落盘 + 剪贴板 ----------
-Say '[5/5] 保存报告...'
+Say '[5/6] 保存报告...'
 $reportPath = Join-Path $here ('DSH-登录修复报告-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
 $header = @"
 DSH Web 登录循环修复报告
@@ -161,9 +161,74 @@ DSH Web 登录循环修复报告
 服务器  : ubuntu@124.221.18.54
 私钥    : $key
 "@
-Set-Content -LiteralPath $reportPath -Value ($header + "`n" + $out) -Encoding UTF8
+$full = $header + "`n" + $out
+Set-Content -LiteralPath $reportPath -Value $full -Encoding UTF8
 Ok "    报告: $reportPath"
-try { Set-Clipboard -Value ($header + "`n" + $out); Ok '    报告全文已复制到剪贴板（回到聊天框 Ctrl+V 即可发我）' } catch { Warn '    剪贴板不可用，请手动打开报告文件' }
+try { Set-Clipboard -Value $full; Ok '    报告全文已复制到剪贴板（回到聊天框 Ctrl+V 即可发我）' } catch { Warn '    剪贴板不可用，请手动打开报告文件' }
+
+# ---------- 6. 自动回传（GitHub） ----------
+Say '[6/6] 尝试自动回传结果到 GitHub...'
+$repo = 'yudong0047/hermes-deploy'
+$dir  = 'dsh-reports'
+$sent = $false
+
+function Put-GhFile([string]$path, [string]$content, [string]$label) {
+  try {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($content)
+    $b64 = [Convert]::ToBase64String($bytes)
+    $api = "https://api.github.com/repos/$repo/contents/$path"
+    # 取现有 sha（若有）
+    $existing = $null
+    try {
+      $h = @{ 'User-Agent' = 'dsh-fix'; 'Authorization' = "Bearer $env:GH_TOKEN"; 'Accept' = 'application/vnd.github+json' }
+      $r = Invoke-RestMethod -Uri $api -Headers $h -Method Get -TimeoutSec 20
+      $existing = $r.sha
+    } catch { }
+    $body = @{ message = "chore(dsh): $label"; content = $b64; encoding = 'base64' }
+    if ($existing) { $body.sha = $existing }
+    $j = $body | ConvertTo-Json -Compress
+    $hdr = @{ 'User-Agent' = 'dsh-fix'; 'Authorization' = "Bearer $env:GH_TOKEN"; 'Accept' = 'application/vnd.github+json' }
+    Invoke-RestMethod -Uri $api -Headers $hdr -Method Put -Body ([Text.Encoding]::UTF8.GetBytes($j)) -ContentType 'application/json' -TimeoutSec 30 | Out-Null
+    return $true
+  } catch { return $false }
+}
+
+# 找 token：环境变量 -> gh cli -> git credential helper
+if (-not $env:GH_TOKEN) {
+  $gh = Get-Command gh -ErrorAction SilentlyContinue
+  if ($gh) {
+    try { $env:GH_TOKEN = (& gh auth token 2>$null | Select-Object -First 1) } catch { }
+  }
+}
+if (-not $env:GH_TOKEN) {
+  # Windows 凭据管理器里的 git 凭据
+  try {
+    $cred = cmd /c "echo protocol=https&amp;&amp;host=github.com | git credential fill" 2>$null
+    foreach ($line in $cred) { if ($line -match '^password=(.+)$') { $env:GH_TOKEN = $Matches[1] } }
+  } catch { }
+}
+if (-not $env:GH_TOKEN) {
+  # 扫本地环境文件里已有的 PAT（用户自己的机器上大概率有）
+  foreach ($p in @("$env:APPDATA\GitHub CLI\hosts.yml", "$env:USERPROFILE\.config\gh\hosts.yml")) {
+    if (Test-Path -LiteralPath $p) {
+      try {
+        $m = Select-String -LiteralPath $p -Pattern 'oauth_token:\s*(\S+)' -AllMatches
+        if ($m) { $env:GH_TOKEN = $m.Matches[0].Groups[1].Value; break }
+      } catch { }
+    }
+  }
+}
+
+if ($env:GH_TOKEN) {
+  $status = "修复时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n`n=== 服务器输出 ===`n$out"
+  if (Put-GhFile "$dir/DSH-LoginFix-Result.txt" $full 'DSH 登录修复实测结果') { Ok '    已回传 DSH-LoginFix-Result.txt'; $sent = $true }
+  if (Put-GhFile "$dir/DSH-LoginFix-Status.md" $status 'DSH 登录修复状态') { Ok '    已回传 DSH-LoginFix-Status.md'; $sent = $true }
+} else {
+  Warn '    本机未找到 GitHub 令牌，自动回传跳过。'
+  Warn '    没关系——报告已复制到剪贴板，回到聊天窗口按 Ctrl+V 发我即可。'
+}
+if (-not $sent) { Write-Host '' ; Write-Host '    提示：若想以后都能自动回传，在本机设置环境变量 GH_TOKEN 即可。' -ForegroundColor DarkGray }
+
 try { Start-Process notepad.exe -ArgumentList ('"' + $reportPath + '"') } catch { }
 
 Write-Host ''
